@@ -8,9 +8,9 @@ must produce a visible diagnostic and leave the shell usable.
 
 ## Checkpoints
 
-1. **Baseline** (current). Build and boot xv6. Reproduce the original behavior
+1. **Baseline** (verified). Build and boot xv6. Reproduce the original behavior
    and compare the console with the contents of the redirected file.
-2. **Implement 2>** in `user/sh.c`. Recognize the operator at a token boundary,
+2. **Implement 2>** (current) in `user/sh.c`. Recognize the operator at a token boundary,
    redirect descriptor 2 and keep ordinary arguments like `2` and `file2` intact.
    Test output and errors from the same command.
 3. **Combined redirection and failures**. Exercise `<`, `>` and `2>` together,
@@ -43,18 +43,55 @@ RISC-V binutils, Perl and bc. The automated check uses Python 3 and pexpect
 From the repository root on Linux, run the following commands.
 
 ```sh
-python3 tests/baseline.py
+python3 tests/redirection.py
 make qemu
 ```
 
-The script checks the original behavior in a fresh temporary build.
-It should print seven PASS lines. After the feature is implemented, the two
-observations involving `err` should change. Run this baseline on the original
-checkpoint for comparison.
+The script runs 32 checks in a temporary build with its own guest disk.
+The [original seven checks](https://github.com/HaseebKhan999/Shell-redirection/tree/aad791d8d491856879086951a301b3c7539a2c75)
+are available at the baseline commit as `tests/baseline.py`.
 
 In QEMU, enter the commands below one at a time at the xv6 `$` prompt.
 Use **Ctrl+A**, release, then **X** to exit. To reset the guest disk,
 `make clean` removes the build products and `fs.img`, including guest files.
+
+## Checkpoint 2 demo and results
+
+Run these commands in xv6 with no file named `missing`. Each row shows
+what appeared at the console during a fresh QEMU run.
+
+| xv6 command | Expected console output | Observed console output |
+| --- | --- | --- |
+| `echo hello > input` | Silent | Silent |
+| `cat < input` | `hello` | `hello` |
+| `cat input missing 2> err` | `hello` | `hello` |
+| `cat err` | `cat: cannot open missing` | `cat: cannot open missing` |
+| `(cat; cat missing) < input > both 2> err` | Silent | Silent |
+| `cat both` | `hello` | `hello` |
+| `cat err` | `cat: cannot open missing` | `cat: cannot open missing` |
+| `echo unexpected 2> .` | `open . failed` | `open . failed` |
+| `echo ready` | `ready` | `ready` |
+
+### How the shell routes errors
+
+In `user/sh.c`, `gettoken()` recognizes adjacent `2>` at the start of
+a token. Both `2>err` and `2> err` work. In `echo 2 > number`, the space
+keeps `2` as an argument. In `echo file2> word`, the digit belongs to
+`file2`. The parser rejects a missing destination before running the command.
+
+`parseredirs()` builds a redirection for descriptor 2 with the same create
+and truncate flags as `>`. In the child, `runcmd()` opens the destination
+while stderr is still available for diagnostics. For a typical command, the
+new file gets descriptor 3. Closing descriptor 2 and calling `dup(3)` makes
+2 refer to the same open file because `fdalloc()` in `kernel/sysfile.c`
+chooses the lowest unused slot. The child closes 3 before executing the
+program. The parent shell retains its console descriptors, so the prompt
+and subsequent errors still appear on screen.
+
+This uses one temporary descriptor. The kernel is unchanged. The shell
+keeps xv6's existing nested redirection order and special handling of
+the parent built-in `cd`. The feature covers file redirection for parsed
+commands. It does not add `2>>` or descriptor-copy syntax such as `2>&1`.
 
 ## Checkpoint 1 results
 
@@ -77,9 +114,8 @@ a separate operator. The shell redirects descriptor 1 to `err`. The program
 `cat` writes the contents of `input` to descriptor 1, then reports the missing
 file on descriptor 2 and exits before reaching the argument `2`.
 
-With the feature implemented, the same command should print `hello` on the
-console and `cat err` should print `cat: cannot open missing`. The space in
-`echo 2 > number` must keep the digit as an ordinary argument.
+The first four baseline commands were also verified manually in QEMU by
+a team member. The two rows involving `err` show the change in behavior.
 
 ## Attribution and team record
 
@@ -88,6 +124,6 @@ requirements come from the CS-333 Fall 2026 handout, section 7, module 22.
 See the [xv6 book](https://github.com/mit-pdos/xv6-riscv-book) for background
 on file descriptors and shell execution.
 
-OpenAI Codex assisted with setup, the Makefile fix, baseline test code,
-QEMU runs and this documentation. Record further assistance and the team's
+OpenAI Codex assisted with setup, the Makefile fix, shell implementation,
+test code, QEMU runs and this documentation. Record further assistance and the team's
 own implementation, verification, analysis and writing as the work proceeds.

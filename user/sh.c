@@ -80,15 +80,22 @@ runcmd(struct cmd *cmd)
     fprintf(2, "exec %s failed\n", ecmd->argv[0]);
     break;
 
-  case REDIR:
+  case REDIR: {
     rcmd = (struct redircmd *)cmd;
-    close(rcmd->fd);
-    if (open(rcmd->file, rcmd->mode) < 0) {
+    // Keep stderr available to report a bad destination, even for 2>.
+    int fd = open(rcmd->file, rcmd->mode);
+    if (fd < 0) {
       fprintf(2, "open %s failed\n", rcmd->file);
       exit(1);
     }
+    // The shell starts with 0, 1 and 2 open. dup takes the lowest free fd.
+    close(rcmd->fd);
+    if (dup(fd) != rcmd->fd)
+      panic("dup failed for redirection");
+    close(fd);
     runcmd(rcmd->cmd);
     break;
+  }
 
   case LIST:
     lcmd = (struct listcmd *)cmd;
@@ -298,6 +305,13 @@ gettoken(char **ps, char *es, char **q, char **eq)
       s++;
     }
     break;
+  case '2':
+    // Only recognize 2> at the beginning of a token.
+    if (s + 1 < es && s[1] == '>') {
+      s += 2;
+      break;
+    }
+    // fall through
   default:
     ret = 'a';
     while (s < es && !strchr(whitespace, *s) && !strchr(symbols, *s))
@@ -383,16 +397,24 @@ parseredirs(struct cmd *cmd, char **ps, char *es)
   int tok;
   char *q, *eq;
 
-  while (peek(ps, es, "<>")) {
-    tok = gettoken(ps, es, 0, 0);
-    if (gettoken(ps, es, &q, &eq) != 'a')
+  // Look ahead without consuming a normal argument such as "2" or "20".
+  char *next = *ps;
+  for (;;) {
+    tok = gettoken(&next, es, 0, 0);
+    if (tok != '<' && tok != '>' && tok != '+' && tok != '2')
+      break;
+    if (gettoken(&next, es, &q, &eq) != 'a')
       panic("missing file for redirection");
+    *ps = next;
     switch (tok) {
     case '<':
       cmd = redircmd(cmd, q, eq, O_RDONLY, 0);
       break;
     case '>':
       cmd = redircmd(cmd, q, eq, O_WRONLY | O_CREATE | O_TRUNC, 1);
+      break;
+    case '2': // 2>
+      cmd = redircmd(cmd, q, eq, O_WRONLY | O_CREATE | O_TRUNC, 2);
       break;
     case '+': // >>
       cmd = redircmd(cmd, q, eq, O_WRONLY | O_CREATE, 1);
