@@ -1,5 +1,6 @@
 """Run the redirection checks in an isolated xv6 guest."""
 
+from itertools import permutations
 from pathlib import Path
 import shutil
 import subprocess
@@ -34,11 +35,21 @@ CASES = [
     ("cat 2> err < input > copy", ""),
     ("cat copy", "hello\n"),
     ("cat err", ""),
-    ("(cat; cat missing) < input > both 2> err", ""),
-    ("cat both", "hello\n"),
-    ("cat err", "cat: cannot open missing\n"),
     ("cat input missing 2>err | cat", "hello\n"),
     ("cat err", "cat: cannot open missing\n"),
+]
+
+# Exercise each order with distinct files for stdin, stdout and stderr.
+# Remove both outputs so an earlier success cannot hide a failed redirect.
+for order in permutations(["< input", "> both", "2> errors"]):
+    CASES.extend([
+        ("(cat; cat missing) " + " ".join(order), ""),
+        ("cat both", "hello\n"),
+        ("cat errors", "cat: cannot open missing\n"),
+        ("rm both errors", ""),
+    ])
+
+CASES += [
     # An invalid target must prevent execution and preserve diagnostics.
     ("echo unexpected 2>", "missing file for redirection\n"),
     ("echo unexpected 2> > out", "missing file for redirection\n"),

@@ -10,10 +10,10 @@ must produce a visible diagnostic and leave the shell usable.
 
 1. **Baseline** (verified). Build and boot xv6. Reproduce the original behavior
    and compare the console with the contents of the redirected file.
-2. **Implement 2>** (current) in `user/sh.c`. Recognize the operator at a token boundary,
+2. **Implement 2>** (verified) in `user/sh.c`. Recognize the operator at a token boundary,
    redirect descriptor 2 and keep ordinary arguments like `2` and `file2` intact.
    Test output and errors from the same command.
-3. **Combined redirection and failures**. Exercise `<`, `>` and `2>` together,
+3. **Combined redirection and failures** (current). Exercise `<`, `>` and `2>` together,
    check missing filenames, directories and inaccessible paths, and verify
    recovery. Test an existing destination, a pipe and ordinary redirection.
 4. **Analysis and regression tests**. Compare before and after, trace descriptor
@@ -47,13 +47,35 @@ python3 tests/redirection.py
 make qemu
 ```
 
-The script runs 32 checks in a temporary build with its own guest disk.
+The script runs 53 checks in a temporary build with its own guest disk.
 The [original seven checks](https://github.com/HaseebKhan999/Shell-redirection/tree/aad791d8d491856879086951a301b3c7539a2c75)
 are available at the baseline commit as `tests/baseline.py`.
 
 In QEMU, enter the commands below one at a time at the xv6 `$` prompt.
 Use **Ctrl+A**, release, then **X** to exit. To reset the guest disk,
 `make clean` removes the build products and `fs.img`, including guest files.
+
+## Checkpoint 3 demo and results
+
+With `hello` in `input` and no file named `missing`, enter each command at
+the xv6 prompt. The first `cat` reads standard input, and the second tries to
+open a missing file. Parentheses apply all three redirections to the group.
+
+| Command | Expected and observed console output |
+| --- | --- |
+| `(cat; cat missing) < input > both 2> errors` | Silent |
+| `cat both` | `hello` |
+| `cat errors` | `cat: cannot open missing` |
+| `echo unexpected 2>` | `missing file for redirection` |
+| `echo unexpected 2> .` | `open . failed` |
+| `echo ready` | `ready` |
+
+All six orders of these three redirects produced the same two files in QEMU.
+The test removes both outputs between runs. Each redirect changes a different
+descriptor and uses a different file, so the order does not affect this case.
+The first invalid command fails during parsing. The second reaches `open()`,
+which rejects the directory as an output file. Neither command prints
+`unexpected`, and the next command still works.
 
 ## Checkpoint 2 demo and results
 
@@ -114,8 +136,8 @@ a separate operator. The shell redirects descriptor 1 to `err`. The program
 `cat` writes the contents of `input` to descriptor 1, then reports the missing
 file on descriptor 2 and exits before reaching the argument `2`.
 
-The first four baseline commands were also verified manually in QEMU by
-a team member. The two rows involving `err` show the change in behavior.
+A team member manually verified the first four commands before and after
+the change in QEMU. The two rows involving `err` show the change in behavior.
 
 ## Attribution and team record
 
