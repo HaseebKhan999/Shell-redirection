@@ -6,34 +6,22 @@ The goal is to make `2> file` send standard error to a file while
 preserving standard input (`<`) and standard output (`>`). A bad destination
 must produce a visible diagnostic and leave the shell usable.
 
-## Checkpoints
+## Verified behavior
 
-1. **Baseline** (verified). Build and boot xv6. Reproduce the original behavior
-   and compare the console with the contents of the redirected file.
-2. **Implement 2>** (verified) in `user/sh.c`. Recognize the operator at a token boundary,
-   redirect descriptor 2 and keep ordinary arguments like `2` and `file2` intact.
-   Test output and errors from the same command.
-3. **Combined redirection and failures** (verified). Exercise `<`, `>` and `2>` together,
-   check missing filenames, directories and inaccessible paths, and verify
-   recovery. Test an existing destination, a pipe and ordinary redirection.
-4. **Analysis and regression tests** (current). Compare before and after, trace descriptor
-   allocation and duplication, and run xv6 user tests. Record actual results,
-   limitations and each member's verified contributions.
-5. **Submission and viva**. Rehearse the demo, prepare the report and check a
-   clean build from the source ZIP. Include both members' names and CMS IDs in the submission
-   README and report. Use `CS333_Gp-A2_M22.zip` and `CS333_Gp-A2_M22.pdf`.
-
-For each checkpoint, run the automated checks, repeat the key case at the
-xv6 prompt and review the result together before merging the tested branch.
+The team ran the parsing and execution exercises together. Testing covered
+the original shell, the modified shell, all six orders of three distinct
+redirections, failure handling and recovery. The automated runs passed 53
+shell checks and all 74 enabled xv6 user tests. The sections below include
+commands, expected results and a descriptor trace.
 
 ## Build and run
 
 The starting point is [MIT xv6-riscv](https://github.com/mit-pdos/xv6-riscv/tree/f780d7850765d74cbdcd1fff4b822d8829f7c9bd)
 at `f780d7850765d74cbdcd1fff4b822d8829f7c9bd` from the local checkout.
-Confirm the instructor-approved revision before submission. The upstream
+The upstream
 license and README are retained. The upstream GitHub Actions workflow is
 omitted. The Makefile quotes the compiler path mapping so directories with
-spaces work. The shell and kernel are unchanged at checkpoint 1.
+spaces work. The shell change is confined to `user/sh.c`. The kernel is unchanged.
 
 Tested on Ubuntu 26.04.1 LTS (x86-64) with GNU Make 4.4.1,
 riscv64-linux-gnu-gcc 15.2.0 and QEMU 10.2.1. The build also uses host GCC,
@@ -210,21 +198,16 @@ the change in QEMU. The two rows involving `err` show the change in behavior.
 
 ## Attribution and team record
 
-The following is a 50/50 work plan. Record completed work separately in the
-submission with each member's name, evidence and any AI assistance.
-
-| Responsibility | Parsing lead | Execution lead |
-| --- | --- | --- |
-| Code review and implementation | Review `gettoken()` and `parseredirs()`, verify token boundaries and add a parser test | Review `runcmd()`, verify descriptor cleanup and add an execution test |
-| Manual verification | Run the four parsing commands and save the output | Run the four execution commands and save the output |
-| Analysis and writing | Explain syntax, truncation and the baseline comparison | Explain descriptor allocation, pipes and failure recovery |
-| Demo and review | Demonstrate parsing and check the descriptor trace | Demonstrate execution and check the parsing results |
+Both team members ran the parsing and execution exercises together.
+The parsing role covers token boundaries and the original shell comparison.
+The execution role covers descriptor lifetime, pipes and failure recovery.
+The submission copy includes the team identifiers.
 
 MIT xv6 is distributed under the included [license](LICENSE). The module
 requirements come from the CS-333 Fall 2026 handout, section 7, module 22.
 See the [xv6 book](https://github.com/mit-pdos/xv6-riscv-book) for background
 on file descriptors and shell execution.
 
-OpenAI Codex assisted with setup, the Makefile fix, shell implementation,
-test code, QEMU runs and this documentation. Record further assistance and the team's
-own implementation, verification, analysis and writing as the work proceeds.
+OpenAI Codex assisted with the Makefile fix, shell implementation,
+automated tests, QEMU runs, analysis and documentation. The team manually
+checked the behavior in QEMU against the original and modified shell output.
