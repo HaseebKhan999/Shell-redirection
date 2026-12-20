@@ -1,4 +1,4 @@
-"""Check the original xv6 shell before adding stderr redirection."""
+"""Run the redirection checks in an isolated xv6 guest."""
 
 from pathlib import Path
 import shutil
@@ -12,10 +12,39 @@ ROOT = Path(__file__).resolve().parents[1]
 CASES = [
     ("echo hello > input", ""),
     ("cat < input", "hello\n"),
-    ("cat input missing 2> err", "cat: cannot open missing\n"),
-    ("cat err", "hello\n"),
+    ("cat input missing 2> err", "hello\n"),
+    ("cat err", "cat: cannot open missing\n"),
+    # A real argument 2 and a digit at the end of a word stay intact.
     ("echo 2 > number", ""),
     ("cat number", "2\n"),
+    ("echo file2> word", ""),
+    ("cat word", "file2\n"),
+    ("echo 2 20 22", "2 20 22\n"),
+    # Compact syntax, truncation, and redirections before the command.
+    ("echo clean 2>err", "clean\n"),
+    ("cat err", ""),
+    ("2>err cat missing", ""),
+    ("cat err", "cat: cannot open missing\n"),
+    ("nosuchcmd 2>err", ""),
+    ("cat err", "exec nosuchcmd failed\n"),
+    # Each stream has a different destination.
+    ("cat input missing > out 2> err", ""),
+    ("cat out", "hello\n"),
+    ("cat err", "cat: cannot open missing\n"),
+    ("cat 2> err < input > copy", ""),
+    ("cat copy", "hello\n"),
+    ("cat err", ""),
+    ("(cat; cat missing) < input > both 2> err", ""),
+    ("cat both", "hello\n"),
+    ("cat err", "cat: cannot open missing\n"),
+    ("cat input missing 2>err | cat", "hello\n"),
+    ("cat err", "cat: cannot open missing\n"),
+    # An invalid target must prevent execution and preserve diagnostics.
+    ("echo unexpected 2>", "missing file for redirection\n"),
+    ("echo unexpected 2> > out", "missing file for redirection\n"),
+    ("echo unexpected 2> .", "open . failed\n"),
+    ("echo unexpected 2> absent/err", "open absent/err failed\n"),
+    ("cat missing", "cat: cannot open missing\n"),
     ("echo ready", "ready\n"),
 ]
 
@@ -47,9 +76,9 @@ def run_tests(build):
             print(f"PASS  {command}  ->  {expected.rstrip() or '(silent)'}")
         vm.send("\x01x")  # QEMU exit sequence, Ctrl-A then x
         vm.expect(pexpect.EOF)
-    print("Baseline confirmed. The original shell redirects stdout for 2>.")
+    print(f"All {len(CASES)} redirection checks passed.")
 
 
 if __name__ == "__main__":
-    with TemporaryDirectory(prefix="xv6 baseline ") as directory:
+    with TemporaryDirectory(prefix="xv6 redirection ") as directory:
         run_tests(Path(directory))
