@@ -61,27 +61,94 @@ void panic(char *);
 struct cmd *parsecmd(char *);
 void runcmd(struct cmd *) __attribute__((noreturn));
 
-// A child keeps a copy of the original diagnostic stream for tracing.
-// The shell tracks its own bindings, not file operations inside programs.
-static int tracing;
+// Keep decoration on the interactive diagnostic channel. No escape
+// sequences go to commands, redirected output files or scripted shells.
+#define RESET   "\033[0m"
+#define CYAN    "\033[1;36m"
+#define GREEN   "\033[1;32m"
+#define AMBER   "\033[1;33m"
+#define PURPLE  "\033[1;35m"
+#define RED     "\033[1;31m"
+#define BOLD    "\033[1m"
+#define BADGE   "\033[30;46m"
+
+static int interactive, ui, tracing;
 static int tracefd = -1;
 static int tracelock[2];
-static char *binding[] = {"console", "console", "console"};
+
+struct binding {
+  char *name;
+  int file;
+};
+static struct binding binding[3];
+static char *initial[3];
 
 static void
-trace(char *fmt, ...)
+putstr(int fd, const char *s)
+{
+  write(fd, s, strlen(s));
+}
+
+static void
+initui(void)
+{
+  struct stat st;
+  int console[3];
+
+  for (int i = 0; i < 3; i++) {
+    console[i] = fstat(i, &st) == 0 && st.type == T_DEVICE;
+    binding[i].name = initial[i] = console[i] ? "console" : "inherited";
+  }
+  ui = interactive = console[0] && console[2];
+  if (ui)
+    putstr(2, "\n" BADGE " xv6 " RESET BOLD "  Shell redirection" RESET
+              "    CS-333 / Gp-A2 / M22\n"
+              CYAN "      fdtrace on" RESET "  show descriptor maps    "
+              CYAN "ui off" RESET "  plain mode\n\n");
+}
+
+enum event { OPENED, DUPLICATED, CLOSED, FAILED, EXECUTING };
+static const char *eventname[] = {"OPEN ", "DUP2 ", "CLOSE", "ERROR", "EXEC "};
+static const char *eventcolor[] = {CYAN, PURPLE, AMBER, RED, GREEN};
+
+// The initial state is inherited from sh. The final state includes pipe
+// setup and every redirection, in the order applied by this child.
+static void
+showmap(void)
+{
+  static const char *label[] = {"stdin ", "stdout", "stderr"};
+  static const char *color[] = {CYAN, GREEN, AMBER};
+
+  putstr(tracefd, BOLD "    FD   STREAM    BEFORE       AFTER\n" RESET);
+  for (int i = 0; i < 3; i++) {
+    fprintf(tracefd, "     %d   %s%s" RESET "    %s%s%s%s\n", i,
+            color[i], label[i], initial[i],
+            strlen(initial[i]) == 7 ? "      " : "    ",
+            binding[i].file ? "file  " : "", binding[i].name);
+  }
+  putstr(tracefd, "\n");
+}
+
+static void
+trace(enum event event, const char *fmt, ...)
 {
   if (tracefd < 0)
     return;
-  // xv6 fprintf writes one byte at a time. Serialize pipeline traces.
+  // Hold one token across the event and its complete descriptor table.
   char token;
   if (read(tracelock[0], &token, 1) != 1)
     return;
-  fprintf(tracefd, "[fd %d] ", getpid());
+  if (ui)
+    fprintf(tracefd, "  pid %d  %s%s" RESET "  ", getpid(),
+            eventcolor[event], eventname[event]);
+  else
+    fprintf(tracefd, "[fd %d] %s  ", getpid(), eventname[event]);
   va_list ap;
   va_start(ap, fmt);
   vprintf(tracefd, fmt, ap);
   va_end(ap);
+  if (ui && event == EXECUTING)
+    showmap();
   write(tracelock[1], &token, 1);
 }
 
@@ -96,27 +163,40 @@ starttrace(void)
 }
 
 static int
-tracecmd(char *cmd)
+setting(char *cmd)
 {
   char *arg = cmd;
   while (*arg && !strchr(" \t\r\n", *arg))
     arg++;
-  if (arg - cmd != 7 || memcmp(cmd, "fdtrace", 7))
+  int *value;
+  char *name;
+  if (arg - cmd == 7 && memcmp(cmd, "fdtrace", 7) == 0) {
+    value = &tracing;
+    name = "fdtrace";
+  } else if (arg - cmd == 2 && memcmp(cmd, "ui", 2) == 0) {
+    value = &ui;
+    name = "ui";
+  } else {
     return 0;
+  }
   while (*arg == ' ' || *arg == '\t')
     arg++;
   char *end = arg + strlen(arg);
   while (end > arg && strchr(" \t\r\n", end[-1]))
     *--end = 0;
-  if (strcmp(arg, "on") == 0)
-    tracing = 1;
-  else if (strcmp(arg, "off") == 0)
-    tracing = 0;
-  else if (*arg && strcmp(arg, "status") != 0) {
-    fprintf(2, "usage: fdtrace [on|off|status]\n");
+  if (strcmp(arg, "on") == 0) {
+    if (value == &ui && !interactive) {
+      fprintf(2, "ui: interactive console required\n");
+      return 1;
+    }
+    *value = 1;
+  } else if (strcmp(arg, "off") == 0) {
+    *value = 0;
+  } else if (*arg && strcmp(arg, "status") != 0) {
+    fprintf(2, "usage: %s [on|off|status]\n", name);
     return 1;
   }
-  fprintf(2, "fdtrace %s\n", tracing ? "on" : "off");
+  fprintf(2, "%s %s\n", name, *value ? "on" : "off");
   return 1;
 }
 
@@ -142,15 +222,15 @@ openreason(char *path, int mode)
 }
 
 static void
-bindfd(int from, int to, char *name)
+bindfd(int from, int to, struct binding target)
 {
   if (dup2(from, to) < 0) {
-    trace("ERROR  invalid source FD %d\n", from);
+    trace(FAILED, "invalid source FD %d\n", from);
     fprintf(2, "redirect: cannot duplicate FD %d to FD %d\n", from, to);
     exit(1);
   }
-  binding[to] = name;
-  trace("DUP2   %d -> %d  (%s)\n", from, to, name);
+  binding[to] = target;
+  trace(DUPLICATED, "%d -> %d  (%s)\n", from, to, target.name);
 }
 
 static void
@@ -158,28 +238,29 @@ redirect(struct redircmd *r)
 {
   if (r->src == CLOSE_FD) {
     close(r->fd); // Closing an already closed stream is harmless.
-    binding[r->fd] = "closed";
-    trace("CLOSE  %d\n", r->fd);
+    binding[r->fd] = (struct binding){"closed", 0};
+    trace(CLOSED, "%d\n", r->fd);
   } else if (r->src >= 0) {
     bindfd(r->src, r->fd, binding[r->src]);
   } else {
     int fd = open(r->file, r->mode);
     if (fd < 0) {
       char *reason = openreason(r->file, r->mode);
-      trace("ERROR  %s (%s)\n", r->file, reason);
+      trace(FAILED, "%s (%s)\n", r->file, reason);
       fprintf(2, "open %s failed (%s)\n", r->file, reason);
       exit(1);
     }
     char *mode = r->mode == O_RDONLY ? "read" :
                  (r->mode & O_APPEND) ? "append" : "truncate";
-    trace("OPEN   %s -> %d  (%s)\n", r->file, fd, mode);
+    trace(OPENED, "%s -> %d  (%s)\n", r->file, fd, mode);
     // An earlier >&- may have freed this exact slot.
+    struct binding target = {r->file, 1};
     if (fd == r->fd) {
-      binding[fd] = r->file;
+      binding[fd] = target;
     } else {
-      bindfd(fd, r->fd, r->file);
+      bindfd(fd, r->fd, target);
       close(fd);
-      trace("CLOSE  %d\n", fd);
+      trace(CLOSED, "%d\n", fd);
     }
   }
 }
@@ -189,7 +270,8 @@ redirect(struct redircmd *r)
 static void
 bindpipe(int p[2], int dest)
 {
-  bindfd(p[dest], dest, dest ? "pipe-write" : "pipe-read");
+  struct binding target = {dest ? "pipe-write" : "pipe-read", 0};
+  bindfd(p[dest], dest, target);
   for (int i = 0; i < 2; i++)
     if (p[i] != dest)
       close(p[i]);
@@ -222,8 +304,11 @@ runcmd(struct cmd *cmd)
     if (ecmd->argv[0] == 0)
       exit(1);
     if (tracefd >= 0) {
-      trace("EXEC   %s | 0=%s  1=%s  2=%s\n", ecmd->argv[0],
-            binding[0], binding[1], binding[2]);
+      if (ui)
+        trace(EXECUTING, BOLD "%s" RESET "\n", ecmd->argv[0]);
+      else
+        trace(EXECUTING, "%s | 0=%s  1=%s  2=%s\n", ecmd->argv[0],
+              binding[0].name, binding[1].name, binding[2].name);
       close(tracelock[0]);
       close(tracelock[1]);
       close(tracefd);
@@ -270,6 +355,9 @@ runcmd(struct cmd *cmd)
 int
 getcmd(char *buf, int nbuf)
 {
+  if (ui)
+    putstr(2, tracing ? CYAN "xv6" RESET AMBER " [trace]" RESET " "
+                      : CYAN "xv6" RESET " ");
   write(2, "$ ", 2);
   memset(buf, 0, nbuf);
   gets(buf, nbuf);
@@ -292,6 +380,8 @@ main(void)
     }
   }
 
+  initui();
+
   // Read and run input commands.
   while (getcmd(buf, sizeof(buf)) >= 0) {
     char *cmd = buf;
@@ -299,7 +389,7 @@ main(void)
       cmd++;
     if (*cmd == '\n') // is a blank command
       continue;
-    if (tracecmd(cmd))
+    if (setting(cmd))
       continue;
     if (cmd[0] == 'c' && cmd[1] == 'd' && cmd[2] == ' ') {
       // Chdir must be called by the parent, not the child.

@@ -11,6 +11,8 @@ and the original shell-only implementation.
 
 Boot with `make qemu` and enter one command at a time at the xv6 prompt.
 Start with no file named `missing`. Use a fresh guest disk for these examples.
+The interactive shell opens with a short banner and a cyan `xv6` prompt.
+An amber `[trace]` marker appears when tracing is active.
 
 ```sh
 echo hello > input
@@ -35,19 +37,30 @@ appears on the console and `out` contains only `hello`.
 | `cmd &>log` or `cmd &>>log` | Open the file once for both streams. The second form appends. |
 | `cmd 2>&-` or `cmd 1>&-` | Close the indicated stream in the child. Another open can reuse that number. |
 | `fdtrace on`, `fdtrace off`, `fdtrace status` | Toggle or inspect shell tracing. It starts off. |
+| `ui off`, `ui on`, `ui status` | Select plain or coloured output independently of tracing. |
 
 The shell applies redirections left to right at each nesting level. An explicit
 output target can be 1 or 2. A copy source can be 0, 1 or 2. A lone digit
 separated from the operator stays an argument. For example, `echo 2 >number`
 writes the digit, while `echo hello 2>number` prints hello and empties number.
 
-Tracing shows shell operations up to the attempted exec. The number in
-`[fd 4]` is the process ID. The EXEC line maps 0, 1 and 2. In a normal
-interactive session they begin on the console. Tracing saves the original
+### Reading the terminal
+
+Every trace event shows the process ID. OPEN is cyan, DUP2 is purple,
+CLOSE is amber, EXEC is green and ERROR is red. The labels are also
+readable without colour. Just before an attempted exec, a table compares
+the shell's initial bindings with the final destinations for descriptors
+0, 1 and 2. Each side of a pipeline gets its own table. The shell tracks
+its own operations up to exec. It cannot observe later opens by the program.
+
+Use `ui off` for the original `$ ` prompt and compact traces. For example,
+`[fd 4]` identifies process 4. The EXEC line lists all three bindings.
+Scripts and shells with redirected diagnostics automatically use plain mode.
+The banner and colour codes stay on the console. Tracing saves the original
 diagnostic stream and uses a two-ended pipe to serialize trace messages
 between related children. These three extra descriptors are closed before
 exec. Concurrent application output can still interleave with the trace.
-The parent handles `cd` and `fdtrace` as standalone built-ins.
+The parent handles `cd`, `ui` and `fdtrace` as standalone built-ins.
 
 The kernel implements `dup2` for exact slot replacement, including when
 another slot was closed earlier. It checks the source before releasing
@@ -79,7 +92,9 @@ python3 tests/redirection.py
 make qemu
 ```
 
-The script runs 115 checks in a temporary build with its own guest disk.
+The script checks the banner, prompt, event colours, descriptor maps,
+pipeline output, scripted input and trace isolation. It then switches to
+plain mode for all 115 redirection checks on the same temporary guest disk.
 It installs `tests/fdcheck.c` only on that disk. The probe checks exact
 descriptor replacement, shared offsets, cleanup and two concurrent append
 writers. No test binary is added to the normal filesystem image.
