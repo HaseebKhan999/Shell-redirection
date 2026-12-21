@@ -169,6 +169,13 @@ def check_ui(vm):
     require(run("ui status")[1] == "ui on\n", "initial UI status")
     require(run("ui invalid")[1] == "usage: ui [on|off|status]\n", "UI usage")
     run("echo hello > input")
+    raw, output = run("fdplan cat input missing >uiout 2>&1")
+    require("PLAN  cat" in output and output.count("file  uiout") == 2 and
+            "\x1b[1;36mstdin" in raw, raw)
+    run("fdaudit on")
+    raw, output = run("echo hello >uiout")
+    require("temp opened=1 closed=1" in output and "\x1b[1;32mPASS" in raw, raw)
+    run("fdaudit off")
     active = "xv6 [trace] "
     run("fdtrace on", active)
     raw, output = run("cat input missing > uilog 2>&1", active)
@@ -210,6 +217,120 @@ def check_ui(vm):
     print("PASS  terminal UI, stream maps, trace isolation and plain mode")
 
 
+def check_tools(vm):
+    """Check complete plans, kernel-backed audits and the on-disk example runner."""
+    def run(command):
+        vm.sendline(command)
+        vm.expect_exact("$ ", timeout=60)
+        transcript = vm.before.replace("\r", "")
+        if not transcript.startswith(command + "\n") or "\x1b" in transcript:
+            raise SystemExit(f"Unexpected plain output: {transcript!r}")
+        return transcript[len(command) + 1:]
+
+    def require(ok, output):
+        if not ok:
+            raise SystemExit(f"FAIL descriptor tools: {output!r}")
+
+    def exact(command, expected):
+        output = run(command)
+        require(output == expected, (command, expected, output))
+
+    exact("fdplan", "usage: fdplan command\n")
+    exact("fdplan echo bad >input 2>", "missing file for redirection\n")
+    exact("fdplanner", "exec fdplanner failed\n")
+    output = run("  fdplan (echo x >input; rm input) &>>newlog; cat <absent | cat 2>&- &")
+    require(output.count("  PLAN  ") == 4 and "background" in output and
+            "append newlog" in output and "read absent" in output and
+            "stdout    console      file  input" in output and
+            "stdout    console      file  newlog" in output and
+            "stderr    console      closed" in output and
+            "pipe-read" in output and "pipe-write" in output, output)
+    exact("cat input", "hello\n")
+    exact("cat newlog", "cat: cannot open newlog\n")
+    exact("fdplan echo " + "x" * 87 + "rm input", "sh: input line too long\n")
+    exact("cat input", "hello\n")
+    output = run("fdplan echo x 1>&- 2>&1")
+    require("cannot copy closed FD 1" in output and "PLAN  echo" not in output, output)
+    output = run("fdplan cat <missing 2>&1 >out")
+    require("stdout    console      file  out" in output and
+            "stderr    console      console" in output and "failed" not in output, output)
+    output = run("fdplan cat >closed 2>&1")
+    require(output.count("file  closed") == 2, output)
+    print("PASS  plans preserve files, order, groups, pipes and closed slots")
+
+    exact("fdaudit status", "fdaudit off\n")
+    exact("fdaudit wrong", "usage: fdaudit [on|off|status]\n")
+    exact("fdaudit on", "fdaudit on\n")
+    exact("fdaudit status", "fdaudit on\n")
+
+    def audit(command, counts, rest=""):
+        output = run(command)
+        pattern = r"\[audit \d+\] \w+  temp opened=(\d+) closed=\1  unexpected=none  missing=none  PASS\n"
+        found = sorted(int(n) for n in re.findall(pattern, output))
+        require(found == counts and re.sub(pattern, "", output) == rest, output)
+
+    audit("cat input missing >audout 2>auderr", [2])
+    audit("cat missing 2>&- 2>auderr", [0])
+    audit("cat input missing 2>&-", [0], "hello\n")
+    audit("echo x >closed 2>&1", [1])
+    audit("cat input missing 2>auderr | cat >audout", [3, 3])
+    audit("(echo hello | cat) 1>&- 2>&-", [2, 2])
+    audit("fdcheck", [0], "fdcheck OK\n")
+    exact("fdtrace on", "fdtrace on\n")
+    output = run("fdcheck")
+    require("EXEC   fdcheck" in output and "missing=none  PASS\nfdcheck OK\n" in output,
+            output)
+    output = run("fdplan echo x >audout")
+    require("  PLAN  echo" in output and "[audit" not in output and "[fd" not in output,
+            output)
+    exact("fdtrace off", "fdtrace off\n")
+    exact("fdaudit off", "fdaudit off\n")
+    exact("cat audout", "hello\n")
+    exact("cat auderr", ERROR)
+    print("PASS  audit counts, pipe slot reuse, trace cleanup and stream isolation")
+
+    exact("echo keep >log", "")
+    for command in ("fddemo", "fddemo 2>&-"):
+        output = run(command)
+        require(output.count("PASS  exit expected") == 10 and
+                'expected "hello\\n"  actual "hello\\n"' in output and
+                "FAIL" not in output and output.endswith("fddemo: 10/10 passed\n"), output)
+    exact("cat log", "keep\n")
+    exact("cat input", "hello\n")
+    output = run("ls")
+    require(not re.search(r"^fdd\d+\s", output, re.M), output)
+    print("PASS  live demo twice, including closed stderr, cleanup and existing files")
+
+
+def check_bad_descriptors(build):
+    """Introduce faults only in the disposable copy after testing the real shell."""
+    source = build / "user/sh.c"
+    original = source.read_text()
+    marker = "    uint actual = fdmask();"
+    if original.count(marker) != 1:
+        raise SystemExit("Update the temporary fault injection point in sh.c")
+    source.write_text(original.replace(marker, '    dup(0); close(1);\n' + marker))
+    subprocess.run(["make", "-s", "fs.img"], cwd=build, check=True)
+    with pexpect.spawn("make", ["-s", "qemu"], cwd=str(build), encoding="utf-8",
+                       echo=False, timeout=30) as vm:
+        vm.expect_exact("$ ")
+        for cmd in ("ui off", "fdaudit on", "touchme"):
+            vm.sendline(cmd)
+            vm.expect_exact("$ ")
+        # The first free slot after the three streams and diagnostic FDs is 6.
+        if "unexpected=6  missing=1  FAIL" not in vm.before or "exec touchme" in vm.before:
+            raise SystemExit(f"FAIL fault injection: {vm.before!r}")
+        vm.sendline("fdaudit off")
+        vm.expect_exact("$ ")
+        vm.sendline("echo ready")
+        vm.expect_exact("$ ")
+        if vm.before.replace("\r", "") != "echo ready\nready\n":
+            raise SystemExit(f"FAIL recovery: {vm.before!r}")
+        vm.send("\x01x")
+        vm.expect(pexpect.EOF)
+    print("PASS  audit rejects an extra descriptor and a missing stream before exec")
+
+
 def run_tests(build):
     # Build a fresh disk without touching the developer's fs.img.
     for name in ("Makefile", "README"):
@@ -244,8 +365,10 @@ def run_tests(build):
                     f"Received (including input): {transcript!r}"
                 )
             print(f"PASS  {command}  ->  {expected.rstrip() or '(silent)'}")
+        check_tools(vm)
         vm.send("\x01x")  # QEMU exit sequence, Ctrl-A then x
         vm.expect(pexpect.EOF)
+    check_bad_descriptors(build)
     print(f"All {len(CASES)} redirection checks passed.")
 
 

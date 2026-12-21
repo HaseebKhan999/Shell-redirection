@@ -3,7 +3,7 @@
 CS-333 Operating Systems · Fall 2026 · CS14A · Gp-A2 · Module 22
 
 The shell supports standard error redirection, ordered descriptor copies,
-closing, append writes and opt-in tracing. The [original Module 22 version](https://github.com/HaseebKhan999/Shell-redirection/tree/core-module-22)
+closing, append writes, dry runs, tracing and descriptor audits. The [original Module 22 version](https://github.com/HaseebKhan999/Shell-redirection/tree/core-module-22)
 is preserved separately. Use that version to reproduce the initial 53 checks
 and the original shell-only implementation.
 
@@ -44,6 +44,54 @@ output target can be 1 or 2. A copy source can be 0, 1 or 2. A lone digit
 separated from the operator stays an argument. For example, `echo 2 >number`
 writes the digit, while `echo hello 2>number` prints hello and empties number.
 
+### Preview, audit and demonstrate
+
+To compare two redirection orders safely, enter these lines in xv6.
+
+```sh
+fdplan cat input missing >log 2>&1
+fdplan cat input missing 2>&1 >log
+```
+
+Read the stderr row in each table. The first plan sends it to `log`.
+The second keeps the original console output. Put `fdplan` first on the
+line. It parses the entire remaining line, including lists, pipes, groups
+and background commands. It never executes the planned commands or opens
+their targets. Paths are hypothetical. A missing input can still appear
+in the plan. The shell rejects lines over 98 characters before the newline
+so the end of a long preview cannot run as a separate command.
+
+```sh
+fdaudit on
+cat input missing 2>err | cat >out
+fdaudit off
+fddemo
+```
+
+The pipeline prints two audit lines in either order. With the usual three
+console streams, each child releases two temporary pipe descriptors and
+one temporary file descriptor. A healthy audit shows `temp opened=3 closed=3`,
+`unexpected=none`, `missing=none` and `PASS`. Use `fdaudit status` to check
+the setting. Auditing starts off and works with or without tracing.
+
+The read-only `fdmask()` syscall returns one bit per open slot in the calling
+process. The shell compares those bits with the inherited slots, intentional
+stream changes and three diagnostic descriptors. It counts temporary
+redirection and pipe slots separately from the diagnostic channel. After
+printing the result, it releases that channel and checks the remaining
+slots again. A mismatch blocks that program's exec. The audit covers slot
+occupancy before exec. It cannot identify which inode a slot points to or
+detect leaks inside a running program.
+
+`fddemo` works without setup. It creates a new directory in the guest,
+runs ten examples through the real shell, compares exit statuses, captured
+stdout, stderr and file bytes, then removes its files. Expected errors
+count as passes only when the status and output match. Look for
+`fddemo: 10/10 passed`. An existing demo directory is never reused.
+Programs can use `exec("/sh", args)` with arguments `{"sh", "-c", command, 0}`
+to run one command string without a prompt. This entry point uses the
+regular parser and executor. Interactive settings stay in the parent shell.
+
 ### Reading the terminal
 
 Every trace event shows the process ID. OPEN is cyan, DUP2 is purple,
@@ -60,7 +108,7 @@ The banner and colour codes stay on the console. Tracing saves the original
 diagnostic stream and uses a two-ended pipe to serialize trace messages
 between related children. These three extra descriptors are closed before
 exec. Concurrent application output can still interleave with the trace.
-The parent handles `cd`, `ui` and `fdtrace` as standalone built-ins.
+The parent handles `cd`, `ui`, `fdaudit` and `fdtrace` as standalone built-ins.
 
 The kernel implements `dup2` for exact slot replacement, including when
 another slot was closed earlier. It checks the source before releasing
@@ -97,7 +145,11 @@ pipeline output, scripted input and trace isolation. It then switches to
 plain mode for all 115 redirection checks on the same temporary guest disk.
 It installs `tests/fdcheck.c` only on that disk. The probe checks exact
 descriptor replacement, shared offsets, cleanup and two concurrent append
-writers. No test binary is added to the normal filesystem image.
+writers. It also checks the kernel mask with a gap before FD 9. The script
+checks dry runs, audit counts, demo output and cleanup, then boots a second
+test build with a deliberately leaked descriptor and a missing stdout.
+Only the disposable build contains these faults and the test probe.
+Run `CPUS=1 python3 tests/redirection.py` to repeat on a single virtual CPU.
 The [original seven checks](https://github.com/HaseebKhan999/Shell-redirection/tree/aad791d8d491856879086951a301b3c7539a2c75)
 are available at the baseline commit as `tests/baseline.py`.
 
