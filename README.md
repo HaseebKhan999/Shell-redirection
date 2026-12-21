@@ -2,26 +2,70 @@
 
 CS-333 Operating Systems · Fall 2026 · CS14A · Gp-A2 · Module 22
 
-The goal is to make `2> file` send standard error to a file while
-preserving standard input (`<`) and standard output (`>`). A bad destination
-must produce a visible diagnostic and leave the shell usable.
+The shell supports standard error redirection, ordered descriptor copies,
+closing, append writes and opt-in tracing. The [original Module 22 version](https://github.com/HaseebKhan999/Shell-redirection/tree/core-module-22)
+is preserved separately. Use that version to reproduce the initial 53 checks
+and the original shell-only implementation.
 
-## Verified behavior
+## Try the extensions
 
-The team ran the parsing and execution exercises together. Testing covered
-the original shell, the modified shell, all six orders of three distinct
-redirections, failure handling and recovery. The automated runs passed 53
-shell checks and all 74 enabled xv6 user tests. The sections below include
-commands, expected results and a descriptor trace.
+Boot with `make qemu` and enter one command at a time at the xv6 prompt.
+Start with no file named `missing`. Use a fresh guest disk for these examples.
+
+```sh
+echo hello > input
+fdtrace on
+cat input missing >log 2>&1
+cat input missing 2>&1 >out
+fdtrace off
+cat log
+cat out
+```
+
+The first command involving `missing` sends both lines to `log`. The next
+copies the original stdout to stderr **before** changing stdout. Its error
+appears on the console and `out` contains only `hello`.
+
+| Syntax | Behavior |
+| --- | --- |
+| `cmd 2>err` | Create or truncate the error file. |
+| `cmd 2>>err` | Create the file if needed and append errors. `>>` appends stdout. |
+| `cmd >log 2>&1` | Copy the current binding of stdout to stderr. |
+| `cmd 2>err 1>&2` | Copy the current binding of stderr to stdout. |
+| `cmd &>log` or `cmd &>>log` | Open the file once for both streams. The second form appends. |
+| `cmd 2>&-` or `cmd 1>&-` | Close the indicated stream in the child. Another open can reuse that number. |
+| `fdtrace on`, `fdtrace off`, `fdtrace status` | Toggle or inspect shell tracing. It starts off. |
+
+The shell applies redirections left to right at each nesting level. An explicit
+output target can be 1 or 2. A copy source can be 0, 1 or 2. A lone digit
+separated from the operator stays an argument. For example, `echo 2 >number`
+writes the digit, while `echo hello 2>number` prints hello and empties number.
+
+Tracing shows shell operations up to the attempted exec. The number in
+`[fd 4]` is the process ID. The EXEC line maps 0, 1 and 2. In a normal
+interactive session they begin on the console. Tracing saves the original
+diagnostic stream and uses a two-ended pipe to serialize trace messages
+between related children. These three extra descriptors are closed before
+exec. Concurrent application output can still interleave with the trace.
+The parent handles `cd` and `fdtrace` as standalone built-ins.
+
+The kernel implements `dup2` for exact slot replacement, including when
+another slot was closed earlier. It checks the source before releasing
+the target. For `O_APPEND`, filewrite chooses EOF under the inode lock for
+each filesystem transaction. Independent writers preserve existing bytes.
+Very large writes and multi-write records can interleave between chunks.
+
+xv6 does not return errno. On an open failure the shell checks the path
+and distinguishes a directory target, an unavailable parent and a parent
+that is a regular file. Other failures use an input or output diagnostic.
 
 ## Build and run
 
 The starting point is [MIT xv6-riscv](https://github.com/mit-pdos/xv6-riscv/tree/f780d7850765d74cbdcd1fff4b822d8829f7c9bd)
 at `f780d7850765d74cbdcd1fff4b822d8829f7c9bd` from the local checkout.
-The upstream
-license and README are retained. The upstream GitHub Actions workflow is
+The upstream license and README are retained. The upstream GitHub Actions workflow is
 omitted. The Makefile quotes the compiler path mapping so directories with
-spaces work. The shell change is confined to `user/sh.c`. The kernel is unchanged.
+spaces work. Use the matching kernel and user programs from the same revision.
 
 Tested on Ubuntu 26.04.1 LTS (x86-64) with GNU Make 4.4.1,
 riscv64-linux-gnu-gcc 15.2.0 and QEMU 10.2.1. The build also uses host GCC,
@@ -35,7 +79,10 @@ python3 tests/redirection.py
 make qemu
 ```
 
-The script runs 53 checks in a temporary build with its own guest disk.
+The script runs 115 checks in a temporary build with its own guest disk.
+It installs `tests/fdcheck.c` only on that disk. The probe checks exact
+descriptor replacement, shared offsets, cleanup and two concurrent append
+writers. No test binary is added to the normal filesystem image.
 The [original seven checks](https://github.com/HaseebKhan999/Shell-redirection/tree/aad791d8d491856879086951a301b3c7539a2c75)
 are available at the baseline commit as `tests/baseline.py`.
 
@@ -43,7 +90,7 @@ In QEMU, enter the commands below one at a time at the xv6 `$` prompt.
 Use **Ctrl+A**, release, then **X** to exit. To reset the guest disk,
 `make clean` removes the build products and `fs.img`, including guest files.
 
-## Checkpoint 4 analysis and regressions
+## Regression checks
 
 On a fresh build in an independent directory, `make qemu` followed by
 `usertests` at the xv6 prompt ran all 74 enabled cases in `user/usertests.c`
@@ -51,8 +98,8 @@ On a fresh build in an independent directory, `make qemu` followed by
 `ALL TESTS PASSED`, and a subsequent `echo ready` printed `ready`.
 Use a disposable guest disk for this full run. The final two cases
 deliberately exhaust blocks and inodes. Both reported `OK` after their
-expected allocation errors. These system tests complement the 53
-shell-specific checks in `tests/redirection.py`.
+expected allocation errors. These system tests complement the dedicated
+checks in `tests/redirection.py`.
 
 The two exercises below start with `echo hello > input` in xv6. Leave
 `missing` absent. Run each command separately. The observations below are
@@ -90,14 +137,13 @@ the shell. Standard input and output stay on the console throughout.
 | --- | --- | --- | --- |
 | After `fork()` | Console | Free | 0 |
 | `open("err", O_WRONLY \| O_CREATE \| O_TRUNC)` | Console | err | 1 |
-| `close(2)` | Free | err | 1 |
-| `dup(3)` returns 2 | err | err | 2 |
+| `dup2(3, 2)` returns 2 | err | err | 2 |
 | `close(3)` | err | Free | 1 |
 | `exec("cat", ...)` succeeds | err | Free at entry | 1 |
 | Child exits | Closed | Closed | 0 |
 
 `kfork()` in `kernel/proc.c` gives the child its own descriptor table.
-`sys_dup()` in `kernel/sysfile.c` uses `fdalloc()` to choose slot 2, and
+`sys_dup2()` in `kernel/sysfile.c` replaces slot 2 explicitly, and
 `filedup()` in `kernel/file.c` increments the open file's reference count.
 Closing 3 removes one reference. The remaining reference keeps the file
 open across `exec()`. In `user/cat.c`, the successful read goes to
@@ -105,12 +151,12 @@ open across `exec()`. In `user/cat.c`, the successful read goes to
 `kexit()` closes the remaining descriptors. The shell waits and prints
 its next prompt using its own descriptor 2.
 
-Opening before closing costs one free descriptor out of the 16 per process
+Opening the file before replacing the target costs one free descriptor out of the 16 per process
 in `kernel/param.h`. With no free slot, opening fails. This design preserves
 the current error destination for reporting open failures. It also releases
 the temporary slot before the next redirection or program execution.
 
-## Checkpoint 3 demo and results
+## Combined redirection
 
 With `hello` in `input` and no file named `missing`, enter each command at
 the xv6 prompt. The first `cat` reads standard input, and the second tries to
@@ -122,7 +168,7 @@ open a missing file. Parentheses apply all three redirections to the group.
 | `cat both` | `hello` |
 | `cat errors` | `cat: cannot open missing` |
 | `echo unexpected 2>` | `missing file for redirection` |
-| `echo unexpected 2> .` | `open . failed` |
+| `echo unexpected 2> .` | `open . failed (destination is a directory)` |
 | `echo ready` | `ready` |
 
 A team member verified the combined command, both failures and recovery
@@ -134,7 +180,7 @@ The first invalid command fails during parsing. The second reaches `open()`,
 which rejects the directory as an output file. Neither command prints
 `unexpected`, and the next command still works.
 
-## Checkpoint 2 demo and results
+## Separate streams
 
 Run these commands in xv6 with no file named `missing`. Each row shows
 what appeared at the console during a fresh QEMU run.
@@ -148,29 +194,16 @@ what appeared at the console during a fresh QEMU run.
 | `(cat; cat missing) < input > both 2> err` | Silent | Silent |
 | `cat both` | `hello` | `hello` |
 | `cat err` | `cat: cannot open missing` | `cat: cannot open missing` |
-| `echo unexpected 2> .` | `open . failed` | `open . failed` |
+| `echo unexpected 2> .` | `open . failed (destination is a directory)` | `open . failed (destination is a directory)` |
 | `echo ready` | `ready` | `ready` |
 
 ### How the shell routes errors
 
-In `user/sh.c`, `gettoken()` recognizes adjacent `2>` at the start of
-a token. Both `2>err` and `2> err` work. In `echo 2 > number`, the space
-keeps `2` as an argument. In `echo file2> word`, the digit belongs to
-`file2`. The parser rejects a missing destination before running the command.
-
-`parseredirs()` builds a redirection for descriptor 2 with the same create
-and truncate flags as `>`. In the child, `runcmd()` opens the destination
-while stderr is still available for diagnostics. For a typical command, the
-new file gets descriptor 3. Closing descriptor 2 and calling `dup(3)` makes
-2 refer to the same open file because `fdalloc()` in `kernel/sysfile.c`
-chooses the lowest unused slot. The child closes 3 before executing the
-program. The parent shell retains its console descriptors, so the prompt
-and subsequent errors still appear on screen.
-
-This uses one temporary descriptor. The kernel is unchanged. The shell
-keeps xv6's existing nested redirection order and special handling of
-the parent built-in `cd`. The feature covers file redirection for parsed
-commands. It does not add `2>>` or descriptor-copy syntax such as `2>&1`.
+In `user/sh.c`, `matchredir()` recognizes operators at token boundaries.
+`parseredirs()` constructs redirections and `ordered()` restores source order.
+`redirect()` opens a file before replacing the target so an open failure
+can use the current diagnostic stream. `bindfd()` calls `dup2()`. When open
+already returned the intended slot, the shell keeps it open.
 
 ## Checkpoint 1 results
 
@@ -198,16 +231,16 @@ the change in QEMU. The two rows involving `err` show the change in behavior.
 
 ## Attribution and team record
 
-Both team members ran the parsing and execution exercises together.
+Both team members ran the original parsing and execution exercises together.
 The parsing role covers token boundaries and the original shell comparison.
 The execution role covers descriptor lifetime, pipes and failure recovery.
-The submission copy includes the team identifiers.
+The extensions were tested separately through automated QEMU runs.
 
 MIT xv6 is distributed under the included [license](LICENSE). The module
 requirements come from the CS-333 Fall 2026 handout, section 7, module 22.
 See the [xv6 book](https://github.com/mit-pdos/xv6-riscv-book) for background
 on file descriptors and shell execution.
 
-OpenAI Codex assisted with the Makefile fix, shell implementation,
+OpenAI Codex assisted with the Makefile fix, kernel and shell changes,
 automated tests, QEMU runs, analysis and documentation. The team manually
 checked the behavior in QEMU against the original and modified shell output.
