@@ -39,6 +39,7 @@ entry("mkdir");
 entry("chdir");
 entry("dup");
 entry("dup2");
+entry("fdmask");
 entry("getpid");
 entry("sbrk");
 entry("pause");
