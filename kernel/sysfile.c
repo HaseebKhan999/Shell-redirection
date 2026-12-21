@@ -84,6 +84,20 @@ sys_dup2(void)
   return dst;
 }
 
+// One bit for each open slot in the calling process. No file pointers
+// or information about other processes cross the syscall boundary.
+uint64
+sys_fdmask(void)
+{
+  struct proc *p = myproc();
+  uint mask = 0;
+  _Static_assert(NOFILE <= 8 * sizeof(mask), "fdmask too small");
+  for (int i = 0; i < NOFILE; i++)
+    if (p->ofile[i])
+      mask |= 1U << i;
+  return mask;
+}
+
 uint64
 sys_read(void)
 {

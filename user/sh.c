@@ -4,6 +4,7 @@
 #include "user/user.h"
 #include "kernel/fcntl.h"
 #include "kernel/stat.h"
+#include "kernel/param.h"
 #include <stdarg.h>
 
 void vprintf(int, const char *, va_list);
@@ -72,13 +73,15 @@ void runcmd(struct cmd *) __attribute__((noreturn));
 #define BOLD    "\033[1m"
 #define BADGE   "\033[30;46m"
 
-static int interactive, ui, tracing;
+static int interactive, ui, tracing, auditing;
+static uint inherited;
+static int tempopened, tempclosed;
 static int tracefd = -1;
 static int tracelock[2];
 
 struct binding {
   char *name;
-  int file;
+  enum { STREAM, FILE_TARGET, SHUT } kind;
 };
 static struct binding binding[3];
 static char *initial[3];
@@ -90,21 +93,25 @@ putstr(int fd, const char *s)
 }
 
 static void
-initui(void)
+initui(int single)
 {
   struct stat st;
   int console[3];
 
   for (int i = 0; i < 3; i++) {
-    console[i] = fstat(i, &st) == 0 && st.type == T_DEVICE;
-    binding[i].name = initial[i] = console[i] ? "console" : "inherited";
+    int open = fstat(i, &st) == 0;
+    console[i] = open && st.type == T_DEVICE;
+    initial[i] = !open ? "closed" : console[i] ? "console" : "inherited";
+    binding[i] = (struct binding){initial[i], open ? STREAM : SHUT};
   }
-  ui = interactive = console[0] && console[2];
+  ui = interactive = !single && console[0] && console[2];
   if (ui)
     putstr(2, "\n" BADGE " xv6 " RESET BOLD "  Shell redirection" RESET
               "    CS-333 / Gp-A2 / M22\n"
               CYAN "      fdtrace on" RESET "  show descriptor maps    "
-              CYAN "ui off" RESET "  plain mode\n\n");
+              CYAN "ui off" RESET "  plain mode\n"
+              CYAN "      fdplan" RESET "  preview    " CYAN "fdaudit on" RESET
+              "  check FDs    " CYAN "fddemo" RESET "  run examples\n\n");
 }
 
 enum event { OPENED, DUPLICATED, CLOSED, FAILED, EXECUTING };
@@ -114,25 +121,91 @@ static const char *eventcolor[] = {CYAN, PURPLE, AMBER, RED, GREEN};
 // The initial state is inherited from sh. The final state includes pipe
 // setup and every redirection, in the order applied by this child.
 static void
-showmap(void)
+showmap(int out, struct binding map[3])
 {
   static const char *label[] = {"stdin ", "stdout", "stderr"};
   static const char *color[] = {CYAN, GREEN, AMBER};
 
-  putstr(tracefd, BOLD "    FD   STREAM    BEFORE       AFTER\n" RESET);
+  fprintf(out, "%s    FD   STREAM    BEFORE       AFTER\n%s",
+          ui ? BOLD : "", ui ? RESET : "");
   for (int i = 0; i < 3; i++) {
-    fprintf(tracefd, "     %d   %s%s" RESET "    %s%s%s%s\n", i,
-            color[i], label[i], initial[i],
+    fprintf(out, "     %d   %s%s%s    %s%s%s%s\n", i,
+            ui ? color[i] : "", label[i], ui ? RESET : "", initial[i],
             strlen(initial[i]) == 7 ? "      " : "    ",
-            binding[i].file ? "file  " : "", binding[i].name);
+            map[i].kind == FILE_TARGET ? "file  " : "", map[i].name);
   }
-  putstr(tracefd, "\n");
+  putstr(out, "\n");
+}
+
+static char *
+accessmode(int mode)
+{
+  return mode == O_RDONLY ? "read" : (mode & O_APPEND) ? "append" : "truncate";
+}
+
+// Walk the parsed tree in a child without invoking any of its operations.
+// Only the left branch needs a snapshot. The right branch can reuse map.
+static void
+plan(struct cmd *cmd, struct binding map[3])
+{
+  struct binding left[3];
+  for (;;) {
+    switch (cmd->type) {
+    case REDIR: {
+      struct redircmd *r = (struct redircmd *)cmd;
+      if (r->src == FROM_FILE) {
+        fprintf(2, "  %s %s -> FD %d\n", accessmode(r->mode), r->file, r->fd);
+        map[r->fd] = (struct binding){r->file, FILE_TARGET};
+      } else if (r->src == CLOSE_FD) {
+        fprintf(2, "  close FD %d\n", r->fd);
+        map[r->fd] = (struct binding){"closed", SHUT};
+      } else {
+        if (map[r->src].kind == SHUT) {
+          fprintf(2, "fdplan: cannot copy closed FD %d\n", r->src);
+          return;
+        }
+        fprintf(2, "  copy FD %d -> FD %d\n", r->src, r->fd);
+        map[r->fd] = map[r->src];
+      }
+      cmd = r->cmd;
+      break;
+    }
+    case PIPE: {
+      struct pipecmd *p = (struct pipecmd *)cmd;
+      memmove(left, map, sizeof(left));
+      left[1] = (struct binding){"pipe-write", STREAM};
+      plan(p->left, left);
+      map[0] = (struct binding){"pipe-read", STREAM};
+      cmd = p->right;
+      break;
+    }
+    case LIST: {
+      struct listcmd *l = (struct listcmd *)cmd;
+      memmove(left, map, sizeof(left));
+      plan(l->left, left);
+      cmd = l->right;
+      break;
+    }
+    case BACK:
+      putstr(2, "  background\n");
+      cmd = ((struct backcmd *)cmd)->cmd;
+      break;
+    case EXEC: {
+      char *name = ((struct execcmd *)cmd)->argv[0];
+      fprintf(2, "  PLAN  %s\n", name ? name : "(no command)");
+      showmap(2, map);
+      return;
+    }
+    default:
+      panic("fdplan: unknown command");
+    }
+  }
 }
 
 static void
 trace(enum event event, const char *fmt, ...)
 {
-  if (tracefd < 0)
+  if (!tracing || tracefd < 0)
     return;
   // Hold one token across the event and its complete descriptor table.
   char token;
@@ -148,18 +221,81 @@ trace(enum event event, const char *fmt, ...)
   vprintf(tracefd, fmt, ap);
   va_end(ap);
   if (ui && event == EXECUTING)
-    showmap();
+    showmap(tracefd, binding);
   write(tracelock[1], &token, 1);
 }
 
 static void
-starttrace(void)
+startdiagnostics(void)
 {
-  if (!tracing)
+  if (!tracing && !auditing)
     return;
+  if (auditing)
+    inherited = fdmask();
   tracefd = dup(2);
   if (tracefd < 0 || pipe(tracelock) < 0 || write(tracelock[1], "t", 1) != 1)
-    panic("fdtrace: no spare descriptors");
+    panic("shell diagnostics: no spare descriptors");
+}
+
+// Account for scratch slots along this child's path through the tree.
+// The three diagnostics descriptors have a separate, fixed lifetime.
+static void
+closetemp(int fd)
+{
+  if (close(fd) == 0)
+    tempclosed++;
+}
+
+static void
+slots(uint mask)
+{
+  if (!mask)
+    putstr(tracefd, "none");
+  for (int i = 0; i < NOFILE; i++) {
+    if (mask & (1U << i)) {
+      fprintf(tracefd, "%d", i);
+      mask &= ~(1U << i);
+      if (mask)
+        putstr(tracefd, ",");
+    }
+  }
+}
+
+static void
+finishdiagnostics(char *name)
+{
+  uint expected = inherited;
+  int ok = 1;
+  if (auditing) {
+    for (int i = 0; i < 3; i++) {
+      if (binding[i].kind == SHUT)
+        expected &= ~(1U << i);
+      else
+        expected |= 1U << i;
+    }
+    uint tools = (1U << tracefd) | (1U << tracelock[0]) | (1U << tracelock[1]);
+    uint actual = fdmask();
+    uint extra = actual & ~(expected | tools);
+    uint missing = (expected | tools) & ~actual;
+    ok = !extra && !missing && tempopened == tempclosed;
+    char token;
+    if (read(tracelock[0], &token, 1) != 1)
+      panic("fdaudit: lock failed");
+    fprintf(tracefd, "[audit %d] %s  temp opened=%d closed=%d  unexpected=",
+            getpid(), name, tempopened, tempclosed);
+    slots(extra);
+    putstr(tracefd, "  missing=");
+    slots(missing);
+    fprintf(tracefd, "  %s%s%s\n", ui ? (ok ? GREEN : RED) : "",
+            ok ? "PASS" : "FAIL", ui ? RESET : "");
+    write(tracelock[1], &token, 1);
+  }
+  close(tracelock[0]);
+  close(tracelock[1]);
+  close(tracefd);
+  // Check again after releasing the original diagnostic channel and lock.
+  if (auditing && (!ok || fdmask() != expected))
+    exit(1);
 }
 
 static int
@@ -173,6 +309,9 @@ setting(char *cmd)
   if (arg - cmd == 7 && memcmp(cmd, "fdtrace", 7) == 0) {
     value = &tracing;
     name = "fdtrace";
+  } else if (arg - cmd == 7 && memcmp(cmd, "fdaudit", 7) == 0) {
+    value = &auditing;
+    name = "fdaudit";
   } else if (arg - cmd == 2 && memcmp(cmd, "ui", 2) == 0) {
     value = &ui;
     name = "ui";
@@ -238,7 +377,7 @@ redirect(struct redircmd *r)
 {
   if (r->src == CLOSE_FD) {
     close(r->fd); // Closing an already closed stream is harmless.
-    binding[r->fd] = (struct binding){"closed", 0};
+    binding[r->fd] = (struct binding){"closed", SHUT};
     trace(CLOSED, "%d\n", r->fd);
   } else if (r->src >= 0) {
     bindfd(r->src, r->fd, binding[r->src]);
@@ -250,16 +389,16 @@ redirect(struct redircmd *r)
       fprintf(2, "open %s failed (%s)\n", r->file, reason);
       exit(1);
     }
-    char *mode = r->mode == O_RDONLY ? "read" :
-                 (r->mode & O_APPEND) ? "append" : "truncate";
+    char *mode = accessmode(r->mode);
     trace(OPENED, "%s -> %d  (%s)\n", r->file, fd, mode);
     // An earlier >&- may have freed this exact slot.
-    struct binding target = {r->file, 1};
+    struct binding target = {r->file, FILE_TARGET};
     if (fd == r->fd) {
       binding[fd] = target;
     } else {
+      tempopened++;
       bindfd(fd, r->fd, target);
-      close(fd);
+      closetemp(fd);
       trace(CLOSED, "%d\n", fd);
     }
   }
@@ -271,10 +410,15 @@ static void
 bindpipe(int p[2], int dest)
 {
   struct binding target = {dest ? "pipe-write" : "pipe-read", 0};
+  // If the required endpoint is already installed, only its peer is
+  // temporary. dup2 itself closes a peer occupying the destination.
+  tempopened += p[dest] == dest ? 1 : 2;
   bindfd(p[dest], dest, target);
+  if (p[1 - dest] == dest)
+    tempclosed++;
   for (int i = 0; i < 2; i++)
     if (p[i] != dest)
-      close(p[i]);
+      closetemp(p[i]);
 }
 
 // Execute cmd.  Never returns.
@@ -303,16 +447,15 @@ runcmd(struct cmd *cmd)
     ecmd = (struct execcmd *)cmd;
     if (ecmd->argv[0] == 0)
       exit(1);
-    if (tracefd >= 0) {
+    if (tracing) {
       if (ui)
         trace(EXECUTING, BOLD "%s" RESET "\n", ecmd->argv[0]);
       else
         trace(EXECUTING, "%s | 0=%s  1=%s  2=%s\n", ecmd->argv[0],
               binding[0].name, binding[1].name, binding[2].name);
-      close(tracelock[0]);
-      close(tracelock[1]);
-      close(tracefd);
     }
+    if (tracefd >= 0)
+      finishdiagnostics(ecmd->argv[0]);
     exec(ecmd->argv[0], ecmd->argv);
     fprintf(2, "exec %s failed\n", ecmd->argv[0]);
     break;
@@ -361,16 +504,56 @@ getcmd(char *buf, int nbuf)
   write(2, "$ ", 2);
   memset(buf, 0, nbuf);
   gets(buf, nbuf);
+  // Never let a long dry run spill over into a second, executable line.
+  if (buf[nbuf - 2] && !strchr("\r\n", buf[nbuf - 2])) {
+    char ch;
+    while (read(0, &ch, 1) == 1 && ch != '\n' && ch != '\r')
+      ;
+    putstr(2, "sh: input line too long\n");
+    buf[0] = '\n';
+    buf[1] = 0;
+  }
   if (buf[0] == 0) // EOF
     return -1;
   return 0;
 }
 
+static void
+runline(char *cmd)
+{
+  while (*cmd == ' ' || *cmd == '\t')
+    cmd++;
+  if (strlen(cmd) >= 6 && memcmp(cmd, "fdplan", 6) == 0 &&
+      (cmd[6] == 0 || strchr(" \t\r\n<>|&;()", cmd[6]))) {
+    cmd += 6;
+    while (*cmd && strchr(" \t\r\n", *cmd))
+      cmd++;
+    if (!*cmd)
+      panic("usage: fdplan command");
+    struct cmd *tree = parsecmd(cmd);
+    putstr(2, "Dry run only. No commands run or paths checked.\n");
+    plan(tree, binding);
+    exit(0);
+  }
+  struct cmd *parsed = parsecmd(cmd);
+  startdiagnostics();
+  runcmd(parsed);
+}
+
 int
-main(void)
+main(int argc, char **argv)
 {
   static char buf[100];
   int fd;
+
+  // A single command from a program such as fddemo. Preserve its streams.
+  if (argc > 1 && strcmp(argv[1], "-c") == 0) {
+    if (argc != 3 || strlen(argv[2]) >= sizeof(buf))
+      panic("usage: sh -c command (under 100 bytes)");
+    initui(1);
+    runline(argv[2]);
+    exit(1);
+  }
 
   // Ensure that three file descriptors are open.
   while ((fd = open("console", O_RDWR)) >= 0) {
@@ -380,7 +563,7 @@ main(void)
     }
   }
 
-  initui();
+  initui(0);
 
   // Read and run input commands.
   while (getcmd(buf, sizeof(buf)) >= 0) {
@@ -397,11 +580,8 @@ main(void)
       if (chdir(cmd + 3) < 0)
         fprintf(2, "cannot cd %s\n", cmd + 3);
     } else {
-      if (fork1() == 0) {
-        struct cmd *parsed = parsecmd(cmd);
-        starttrace();
-        runcmd(parsed);
-      }
+      if (fork1() == 0)
+        runline(cmd);
       wait(0);
     }
   }

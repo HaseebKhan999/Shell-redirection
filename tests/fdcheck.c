@@ -17,6 +17,7 @@ int
 main(void)
 {
   char buf[128];
+  check(fdmask() == 7, "exact shell inheritance");
   int fd = open("fdtest", O_CREATE | O_TRUNC | O_RDWR);
   check(fd == 3, "no extra descriptors inherited from sh");
   check(dup2(fd, fd) == fd, "same descriptor");
@@ -24,8 +25,10 @@ main(void)
   check(dup2(fd, 9) == 9, "non-contiguous target");
   check(write(fd, "a", 1) == 1 && write(9, "b", 1) == 1, "shared offset");
   close(fd);
+  check(fdmask() == (7 | (1U << 9)), "hole before high descriptor");
   check(write(9, "c", 1) == 1, "independent lifetime");
   close(9);
+  check(fdmask() == 7, "closed high descriptor");
 
   // Open twice before forking: a stale open-time offset would lose data.
   int a = open("fdtest", O_WRONLY | O_APPEND);
