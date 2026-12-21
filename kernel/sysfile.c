@@ -66,6 +66,25 @@ sys_dup(void)
 }
 
 uint64
+sys_dup2(void)
+{
+  int src, dst;
+  struct file *f;
+  struct proc *p = myproc();
+
+  argint(1, &dst);
+  if (argfd(0, &src, &f) < 0 || dst < 0 || dst >= NOFILE)
+    return -1;
+  if (src != dst) {
+    struct file *old = p->ofile[dst];
+    p->ofile[dst] = filedup(f);
+    if (old)
+      fileclose(old);
+  }
+  return dst;
+}
+
+uint64
 sys_read(void)
 {
   struct file *f;
@@ -383,6 +402,7 @@ sys_open(void)
   f->ip = ip;
   f->readable = !(omode & O_WRONLY);
   f->writable = (omode & O_WRONLY) || (omode & O_RDWR);
+  f->append = (omode & O_APPEND) != 0;
 
   if ((omode & O_TRUNC) && ip->type == T_FILE) {
     itrunc(ip);
