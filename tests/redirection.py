@@ -142,6 +142,74 @@ CASES += [
 ]
 
 
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def check_ui(vm):
+    """Exercise the interactive interface before switching to plain mode."""
+    def require(ok, transcript):
+        if not ok:
+            raise SystemExit(f"FAIL terminal UI: {transcript!r}")
+
+    def run(command, prompt="xv6 "):
+        vm.sendline(command)
+        vm.expect_exact("$ ")
+        raw = vm.before.replace("\r", "")
+        text = ANSI.sub("", raw)
+        require(text.startswith(command + "\n") and text.endswith(prompt), raw)
+        if prompt:
+            require(raw.endswith("\x1b[0m "), raw)
+        else:
+            require("\x1b" not in raw, raw)
+        return raw, text[len(command) + 1:len(text) - len(prompt)]
+
+    banner = vm.before.replace("\r", "")
+    require("Shell redirection" in banner and "fdtrace on" in banner and
+            "ui off" in banner and "\x1b[" in banner, banner)
+    require(run("ui status")[1] == "ui on\n", "initial UI status")
+    require(run("ui invalid")[1] == "usage: ui [on|off|status]\n", "UI usage")
+    run("echo hello > input")
+    active = "xv6 [trace] "
+    run("fdtrace on", active)
+    raw, output = run("cat input missing > uilog 2>&1", active)
+    for code, label in [(36, "OPEN"), (35, "DUP2"), (33, "CLOSE"), (32, "EXEC")]:
+        require(f"\x1b[1;{code}m{label}" in raw, raw)
+    require("FD   STREAM    BEFORE       AFTER" in output, output)
+    require("0   stdin     console      console" in output, output)
+    require("1   stdout    console      file  uilog" in output, output)
+    require("2   stderr    console      file  uilog" in output, output)
+
+    _, output = run("cat input missing 2>&1 > uiout", active)
+    require("1   stdout    console      file  uiout" in output and
+            "2   stderr    console      console" in output and
+            output.endswith(ERROR), output)
+    _, output = run("cat missing 2>&-", active)
+    require("2   stderr    console      closed" in output and ERROR not in output, output)
+    _, output = run("cat <input 2>&1 | cat > uipipe", active)
+    require(output.count("FD   STREAM") == 2 and
+            "0   stdin     console      file  input" in output and
+            "2   stderr    console      pipe-write" in output and
+            "0   stdin     console      pipe-read" in output, output)
+    raw, output = run("echo no 2> .", active)
+    require("\x1b[1;31mERROR" in raw and "destination is a directory" in output
+            and "EXEC" not in output, output)
+    require(run("fdcheck", active)[1].endswith("fdcheck OK\n"), "trace cleanup")
+    run("ui off", "")
+    require(run("fdtrace status", "")[1] == "fdtrace on\n", "tracing remains on")
+    run("fdtrace off", "")
+    # Byte-for-byte checks here include any stray ANSI codes in saved output.
+    for name, expected in [("uilog", BOTH), ("uiout", "hello\n"), ("uipipe", "hello\n")]:
+        require(run("cat " + name, "")[1] == expected, name)
+    run("ui on")
+    run("echo ui on > script")
+    run("sh < script 2> scriptlog")
+    run("ui off", "")
+    # The nested shell prints two literal prompts into scriptlog.
+    vm.sendline("cat scriptlog")
+    vm.expect_exact("cat scriptlog\r\n$ ui: interactive console required\r\n$ $ ")
+    print("PASS  terminal UI, stream maps, trace isolation and plain mode")
+
+
 def run_tests(build):
     # Build a fresh disk without touching the developer's fs.img.
     for name in ("Makefile", "README"):
@@ -161,6 +229,7 @@ def run_tests(build):
     ) as vm:
         vm.expect_exact("init: starting sh")
         vm.expect_exact("$ ")
+        check_ui(vm)
         for command, expected in CASES:
             vm.sendline(command)
             vm.expect_exact("$ ")
